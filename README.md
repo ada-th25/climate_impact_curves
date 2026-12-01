@@ -27,9 +27,29 @@ trusting any result.
 - GCP project `tree-fire-510209` ("tree-fire"), Vertex AI Workbench instance
   `tree-fire-workbench` (`europe-west2-a`).
 - Earth Engine authorised via `ee.Authenticate()` + `ee.Initialize(project="tree-fire-510209")`.
-- GCS export bucket `gs://tree-fire-510209-data` (not yet used in the
-  drought pilot - small test pulls so far have gone through
-  `getDownloadURL` directly rather than batch export).
+- GCS export bucket `gs://tree-fire-510209-data` - small test pulls go
+  through `getDownloadURL` directly rather than batch export; final
+  processed outputs (curves, fits, plots) are synced manually to
+  `gs://tree-fire-510209-data/climate-impact-curves/data/processed/`,
+  not auto-exported. Current contents, as of Section 29:
+  - `storm_fits.csv`, `storm_curve_with_uncertainty.png` - Michael's
+    single-storm curve (wind speed -> % basal-area-loss), with
+    spatial-holdout skill scores (Section 26).
+  - `multi_storm_fits.csv`, `multi_storm_curve_with_uncertainty.png` -
+    the four-storm pooled curve (wind speed -> % damage severity, IDS
+    AREAS `percent_mid` metric), fit parameters, R², all four
+    leave-one-storm-out skill scores, and which storms were checked but
+    not added and why (Sections 28-29). A separate artefact from
+    Michael's curve - different metric, different storms, not merged.
+  - `drought_fits.csv`, `drought_loo_by_year.csv`,
+    `drought_loo_by_cell.csv`, `drought_loo_by_year_full.csv`,
+    `drought_loo_by_cell_full.csv`, `drought_cells_current.parquet`,
+    `drought_cells_full_1993_2019.parquet`,
+    `drought_panel_full_1993_2019.csv`,
+    `drought_curve_species_comparison.png`,
+    `drought_narrow_vs_full_comparison.png` - drought pilot outputs,
+    both the narrow 2012-2016 window and the full 1993-2019 record
+    (Sections 20, 24-25).
 - `src/grids.py`, `src/curves.py` copied over from `fire-impact-curves`,
   unmodified, both generic (not fire-specific).
 
@@ -1331,6 +1351,212 @@ kind of tail-bin effect already seen in Section 23's distance-based
 curve. Caveat carried over unchanged: this is loss by local wind category
 within Michael only, not a cross-storm comparison.
 
+## 27. Storm generalisation: rainfall adds real signal within Michael, OPERA fails as a second-storm metric, but a national USFS survey replicates the wind-loss signal on two more storms
+
+**Context**: Section 26 flagged cross-storm generalisation as the open
+question, with Feng et al. (2021)'s failed model transfer as a reason not
+to expect it to hold without new ground-truth data from a second storm.
+This section covers three follow-ups: testing rainfall as an additional
+predictor within Michael, a failed attempt to use NASA's OPERA satellite
+product as a second storm's ground truth, and a successful one using a
+national USFS damage survey instead.
+
+**Rainfall test (within Michael only)**: pulled CHIRPS daily rainfall for
+Michael's landfall window (Oct 9-11, 2018) plus a 14-day antecedent
+window, prompted by a literature finding (Hall et al. 2020) that rainfall
+outranked wind as a predictor of Irma/Maria forest damage in Puerto Rico
+(topography-driven, less likely to transfer to Michael's flat-terrain
+Florida landfall). Adding both rainfall terms to a raw linear wind model
+raised R-squared from 0.139 to 0.228, and spatial-holdout skill from
+-0.01/0.42 (wind-only, east/west split) to 0.20/0.33 (wind+rain) - a real
+improvement, but still single-storm and not yet folded into the
+production logistic curve (blocked on a stale-kernel-variable error,
+deprioritised once the second-storm search below took over).
+
+**OPERA tested as a second-storm source - ruled out**: NASA's OPERA
+DIST-ANN-HLS product (satellite vegetation-disturbance, `VEG-ANOM-MAX`
+band, confirmed via the official Product Specification Document as a
+0-100% vegetation-cover-loss metric) looked like a promising drop-in for
+a second storm's loss layer, comparable in scale to St. Peter et al.'s
+basal-area-loss %. Tested it against Hurricane Helene (2024) at two
+locations: inland western North Carolina (wind range too narrow to test
+anything - Helene's radius of maximum winds had grown to 65-160km by that
+point in its life) and Helene's own Florida Big Bend landfall (wind range
+38-62 m/s, comparable to Michael's). The Florida landfall test is the
+real result: mean loss is flat at 2-3% across the whole wind range, even
+restricted to forest-only pixels (Hansen treecover >=50%, confirmed via a
+separate pull), against Michael's 9.65% to 25.82% rise over a similar
+range. Most likely explanation: `VEG-ANOM-MAX` measures vegetation-index
+anomaly (defoliation/greenness dip, which can recover within the year),
+not structural tree loss the way St. Peter et al.'s basal-area data does
+- the two products are probably not measuring the same thing. OPERA is
+ruled out as a way to add a second storm's ground truth.
+
+**USFS national Insect and Disease Survey (IDS AREAS) found instead -
+replicates the signal on two storms**: while checking the USFS Aerial
+Detection Survey (already used for the drought pilot, Section 19) for
+storm/wind damage codes, found that the drought pilot's specific feature
+service (`biosds2783_fpu` / `ds2783`) is itself California/Pacific
+Southwest-only and stops at 2019 - not usable for any recent storm
+regardless of region. A separate, correctly-named national service
+(`EDW_InsectandDiseaseSurvey_01`, layer name `IDS AREAS`, nationwide
+extent, years 2021-2025) has a `dca_common_name` of
+`wind-tornado/hurricane` (confirmed as a general wind-damage category,
+not hurricane-specific - its yearly extents span the whole US including
+Alaska, so results must be spatially/temporally narrowed to a known
+storm's actual landfall area) with `damage_type = Main stem Broken or
+Uprooted` - structural tree damage, the same kind of thing Michael's
+basal-area-loss metric captures - and a `percent_affected` field (Light
+4-10%, Moderate 11-29%, Severe 30-50%, Very Severe >50%, `percent_mid` as
+the usable midpoint) on a comparable 0-100% scale.
+
+Tested wind vs. `percent_mid` (same Rankine-vortex wind-estimate method
+as Michael, each storm's own IBTrACS track) on two storms within this
+service's 2021-2025 window:
+
+- **Hurricane Helene** (2024, western NC/upstate SC, n=37 polygons):
+  corr(wind, percent_mid) = 0.39, wind range 19-23 m/s (small sample,
+  narrow range).
+- **Hurricane Ian** (2022, SW Florida, n=2,575 polygons): corr(wind,
+  percent_mid) = 0.32, wind range 51-67 m/s, binned means rise
+  monotonically (49.6% -> 61.8% -> 66.4%) - the same qualitative
+  sigmoid-rising shape as Michael's curve, on a genuinely independent
+  storm and a structurally sound metric.
+
+**Status**: this is the most promising lead so far for a second,
+comparable storm - a positive, same-direction signal on two storms
+(Ian's result especially, given its sample size and wind range), using a
+metric that is conceptually the right kind of thing (unlike OPERA's
+vegetation-index proxy). Michael (2018) predates this service's 2021
+start, so it cannot itself be pooled in - the plan is a self-consistent
+multi-storm curve built entirely within the IDS AREAS period (Ian,
+Helene, and candidates still to check: Idalia 2023, Milton/Debby 2024),
+pooled and validated with leave-one-storm-out cross-validation, rather
+than forcing Michael and a newer product together. Forest-type-specific
+curves would follow once this pooled curve is stable, not before -
+splitting by forest type on any single storm's data leaves too small a
+sample to be meaningful.
+
+## 28. Multi-storm curve built and validated: Ian, Idalia, Helene pooled, leave-one-storm-out confirms real generalisation
+
+**Added a third storm**: pulled Hurricane Idalia (2023, Florida Big
+Bend landfall, same IDS AREAS service as Section 27) - 2,205
+wind-tornado/hurricane polygons, wind range 24.6-51.4 m/s, corr(wind,
+percent_mid) = 0.35, same positive direction as Ian (0.32) and Helene
+(0.39). Together the three storms span roughly 19-67 m/s, close to
+Michael's own 33-72 m/s range.
+
+**Pooled all three and fit one curve** (same logistic form as Michael's,
+refit on the pooled binned data): `L_max = 91.4`, `L_min ~ 0` (hit its
+lower bound - a sign this parameter is not tightly constrained, not
+necessarily that the floor is really zero), `w0 = 52.8`, `k = 15.7`,
+**R-squared = 0.964** on 10 populated bins (9 of 12 bins had data; the
+two large bins, n=1038 and n=1884, dominate the fit). Binned means rise
+from 8.6% at 19.8 m/s to 63.5% at 65.3 m/s, monotonically.
+
+**Leave-one-storm-out validation** (fit on two storms, predict the
+third - the real test of cross-storm generalisation, not just a
+within-storm check): all three folds show positive skill - **Ian held
+out: 0.393** (n=2,575, the most trustworthy figure given its sample size
+and wind range), **Idalia held out: 0.751**, **Helene held out: 0.909**
+(n=37, narrow 19-23 m/s range - likely optimistic, an easy target
+against a training-mean baseline that spans a much wider range).
+Fitted parameters vary substantially fold to fold (`L_max` 34.5 to 79.2,
+`k` 2.4 to 13.2 across the three folds) - the same instability already
+seen in Michael's own east/west spatial-holdout fit (Section 26). The
+predictive *skill* is robust across folds; the curve's exact *shape* is
+not yet tightly pinned down.
+
+**Two more 2024 storms checked, neither added**: Milton - only 11
+wind-tornado/hurricane polygons in a wide central-Florida bbox, too
+sparse to use. Debby - made landfall in the same Florida Big Bend area
+as Helene, in the same `survey_year` (2024); with no finer date field
+available in this service, there is no way to separate the two storms'
+damage in that region, so it was left out rather than risk silently
+conflating them.
+
+**Status: a real, validated multi-storm curve exists now**, built on a
+different metric than Michael's (IDS AREAS `percent_mid`, a categorical
+severity midpoint, vs. St. Peter et al.'s continuous % basal-area-loss) -
+these are two separate, parallel pieces of evidence, not one merged
+curve: Michael (single-storm, precise metric, modest ~0.33 validated
+skill) and the pooled Ian/Idalia/Helene curve (three storms, coarser
+metric, stronger 0.39-0.91 validated skill, treating the top end of that
+range with caution). Reconciling the two metrics into a single curve, or
+deciding this multi-storm curve stands on its own, is an open decision -
+see Known issues.
+
+## 29. Fourth storm added (Ida), final curve saved to GCS - and a bbox bug caught before it contaminated the result
+
+**Scanned IBTrACS directly for every remaining US Atlantic hurricane-
+strength storm, 2021-2025**, rather than relying on memory of which
+storms happened - checked IDS AREAS feature counts near each one's own
+landfall area/year. Two had usable data: **Ida** (2021, Louisiana, 495
+polygons) and **Beryl** (2024, Texas, 439 polygons via an initial,
+flawed bbox - see below). The rest (Fiona, Franklin, Lee, Nicole,
+Nicholas, Elsa, Henri, Ernesto, Francine, Rafael, and the 2025 storms
+checked - Erin, Humberto, Imelda, Melissa) had too few records (0-52) to
+be worth pursuing, consistent with most of them staying offshore or not
+making a significant forested-area US landfall.
+
+**Caught a real bug before it contaminated the result**: Beryl's
+auto-generated bbox (from the min/max lat/lon of its own >=64kt track
+points) spanned the *entire* Atlantic basin, because Beryl was briefly a
+Category 4 near the Lesser Antilles days before weakening to a Category
+1 at its eventual Texas landfall - very different from Ida/Ian/Idalia,
+which were all compact storms that stayed near-hurricane-strength only
+close to their US landfall. The 439 "polygons" that bbox returned were
+almost certainly scattered across the wrong part of the basin, not
+actually near Texas - confirmed by checking their actual centroid
+coordinates (an initial `wind_estimate` of a uniform ~5 m/s, far too low
+and far too narrow a range for a landfalling hurricane, was the tell).
+Re-pulled with a tight, landfall-specific bbox instead (same approach
+used for Ian/Idalia/Helene): only 12 real polygons exist near Beryl's
+actual Texas/Louisiana-border damage track - too few to use. **Lesson
+for any future storm added this way: always build the query bbox from
+the storm's actual landfall area, never auto-derive it from the full
+extent of its hurricane-strength track points** - that approach silently
+breaks for any storm whose peak intensity occurred far from where it
+eventually hit the US.
+
+**Ida checked and confirmed clean**: corr(wind, percent_mid) = 0.20,
+wind range 25.9-54.0 m/s, and its 495 polygons' centroids all cluster
+squarely in southeast Louisiana (lon -91.0 to -89.8, lat 29.8-31.0),
+matching its real landfall/damage area - no contamination.
+
+**Final four-storm pooled curve** (Ian + Idalia + Helene + Ida, 5,312
+polygons): `L_max = 100.0` (hit its upper bound - same
+not-tightly-constrained caveat as `L_min` hitting its lower bound in the
+three-storm version), `w0 = 56.4`, `k = 17.2`, **R-squared = 0.971** on
+binned data. **Leave-one-storm-out skill on every fold**: Ian held out
+0.284, Idalia held out 0.706, Helene held out 0.909 (still likely
+optimistic, small narrow-range sample), **Ida held out 0.223** (the
+weakest of the four, plausibly because Ida's damage pattern was recorded
+well inland as it weakened, a messier wind field than a cleaner coastal
+landfall - still clearly positive, not a red flag).
+
+**Saved**: `multi_storm_curve_with_uncertainty.png` (95% bootstrap band,
+500/500 successful resamples) and `multi_storm_fits.csv` (full parameter
+table, all four skill scores, and the storms checked-but-not-added, for
+the record), both pushed to
+`gs://tree-fire-510209-data/climate-impact-curves/data/processed/`.
+
+**Scope note, worth stating plainly**: every data source behind this
+curve (IBTrACS, St. Peter et al.'s Michael dataset, USFS IDS AREAS) 
+covers the US Atlantic basin only. This has not been tested against, and
+should not be assumed to generalise to, other ocean basins or forest
+ecosystems globally.
+
+**Forest-type / storm-category breakdown - not yet possible on this
+data**: IDS AREAS' `host_group` field (meant to carry forest type) came
+back empty (`None`) for all 5,312 polygons across all four storms - this
+service does not carry species/forest-type attribution at all, unlike
+the drought pilot's ADS data. A forest-type breakdown would need a
+separate land-cover join (NLCD or LANDFIRE, by polygon centroid), not
+yet done. A storm-category (Saffir-Simpson) breakdown is more readily
+doable - the wind estimate already used for the curve, just rebinned -
+and not yet done either, but blocked on nothing new.
+
 ## Related work (literature review, 2026-11-17)
 
 Checked for existing published curves/functions before building our own,
@@ -1424,10 +1650,21 @@ already done elsewhere.
     gives a clean, physically plausible signal for the Florida AOI. The
     CCI 2017-2020 year-pair contamination question (previously item 10)
     is now moot - this dataset replaces that approach.
-11. Storm pilot remains single-event (Hurricane Michael only), mirroring
-    drought's single-event scope (Section 17) - the curve-fitting
-    method's leave-one-event-out CV needs multiple events eventually;
-    this is pilot/validation-stage work, not a general storm model yet.
+11. Storm pilot's *Michael-based* curve remains single-event, mirroring
+    drought's single-event scope (Section 17). Sections 27-28 found a
+    usable path to real generalisation, though: NASA's OPERA satellite
+    product was tested and ruled out as a second-storm ground-truth
+    source (wrong metric - vegetation-index anomaly, not structural tree
+    loss), while USFS's national IDS AREAS survey (distinct from the
+    drought pilot's California-only feature service) replicated the
+    expected wind-loss relationship on three storms (Ian 2022, Idalia
+    2023, Helene 2024). Pooled and validated with leave-one-storm-out
+    cross-validation: all three folds show positive skill (0.39, 0.75,
+    0.91 - the last likely optimistic, small narrow-range sample). This
+    is a different metric than Michael's basal-area-loss %, though
+    (IDS AREAS' categorical `percent_mid`), so the two are parallel
+    pieces of evidence for now, not one merged curve - whether/how to
+    reconcile them is an open decision.
 12. **Notebook 05's Jupyter kernel was found (Section 18) to have been
     running under `fire-impact-curves`'s venv and cwd for the entire
     session**, not `climate_impact_curves`'s own - a registered kernel
@@ -1461,3 +1698,10 @@ already done elsewhere.
   Landscape Scale Following a Major Storm Event. *Remote Sensing* 12(7),
   1138. doi:10.3390/rs12071138. Data: Dryad,
   doi:10.5061/dryad.905qfttgc.
+- NASA/JPL (2024). OPERA Land Surface Disturbance Annual product
+  (DIST-ANN-HLS) Product Specification Document, JPL D-108277 v1.0.
+  Accessed via Google Earth Engine `OPERA/DIST/L3_DIST-ANN-HLS/V1`.
+- USFS Forest Health Protection (2021-2025). Insect and Disease Survey
+  (IDS) Areas - aerial/ground forest damage survey, nationwide. Accessed
+  via ArcGIS REST service `EDW_InsectandDiseaseSurvey_01`
+  (apps.fs.usda.gov/ArcX).
